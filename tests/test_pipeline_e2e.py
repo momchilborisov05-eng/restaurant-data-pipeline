@@ -23,7 +23,9 @@ from restaurant_pipeline.quality import DataQualityError
 
 pytestmark = pytest.mark.fileio
 
-CONFIG = GeneratorConfig(sites=3, days=4, start_date=date(2026, 11, 2), seed=7, late_files=1)
+# Four sites give 37 to 46 shift rows per day. With three sites a day can have about 20,
+# and three dirty shifts then push that day's shift reject rate past the default 10% limit.
+CONFIG = GeneratorConfig(sites=4, days=4, start_date=date(2026, 11, 2), seed=7, late_files=1)
 DAILY_COLUMNS = ["date_key", *DAILY_MEASURES, "labour_cost_pct", "sales_per_labour_hour"]
 ROLE_COLUMNS = ["date_key", *ROLE_MEASURES, "avg_hourly_rate"]
 
