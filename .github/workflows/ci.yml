@@ -1,0 +1,143 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  lint:
+    name: Lint and type check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install
+        run: python -m pip install -e ".[dev]"
+      - name: ruff check
+        run: ruff check .
+      - name: ruff format
+        run: ruff format --check .
+      - name: mypy (strict)
+        run: mypy
+
+  unit:
+    name: Unit and pipeline tests (local Spark)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Install
+        run: python -m pip install -e ".[dev]"
+      - name: pytest (everything except the SQL Server tests)
+        run: pytest -m "not integration" -v --junitxml=pytest-unit.xml
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytest-unit
+          path: pytest-unit.xml
+
+  integration:
+    name: Integration (SQL Server 2022)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      MSSQL_HOST: localhost
+      MSSQL_PORT: "1433"
+      MSSQL_USER: sa
+      MSSQL_DATABASE: restaurant_dw
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Install
+        run: python -m pip install -e ".[dev]"
+
+      - name: Generate a CI-only SA password
+        # Throwaway value for a container that only lives for this job. It is random
+        # per run, masked in the logs and never stored anywhere.
+        run: |
+          password="CiOnly-$(openssl rand -hex 12)-Aa1"
+          echo "::add-mask::${password}"
+          echo "MSSQL_PASSWORD=${password}" >> "$GITHUB_ENV"
+
+      - name: Start SQL Server 2022
+        run: |
+          docker run -d --name mssql \
+            -e ACCEPT_EULA=Y \
+            -e MSSQL_SA_PASSWORD="${MSSQL_PASSWORD}" \
+            -e MSSQL_PID=Developer \
+            -p 1433:1433 \
+            mcr.microsoft.com/mssql/server:2022-latest
+
+      - name: Apply migrations (rdp migrate)
+        run: rdp migrate --wait-seconds 180
+
+      - name: Migrations are idempotent
+        run: rdp migrate | tee migrate-again.txt && grep -q "already up to date" migrate-again.txt
+
+      - name: Generate synthetic landing files (rdp generate)
+        run: rdp generate
+
+      - name: Replay every arrival day into the lake and SQL Server (rdp replay)
+        run: rdp replay --load-sql
+
+      - name: Verify lake against the generator manifest and SQL Server against gold
+        run: rdp verify --sql
+
+      - name: Re-run every business date; the warehouse must not change
+        run: rdp run --load-sql --expect-no-changes
+
+      - name: Verify again after the re-run
+        run: rdp verify --sql
+
+      - name: pytest (SQL Server integration tests)
+        run: pytest -m integration -v --junitxml=pytest-integration.xml
+
+      - name: SQL Server log
+        if: failure()
+        run: docker logs mssql 2>&1 | tail -n 100
+
+      - name: Upload run reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: run-reports
+          path: |
+            data/lake/_runs/
+            data/landing/_generator_manifest.json
+            pytest-integration.xml
+          if-no-files-found: warn
