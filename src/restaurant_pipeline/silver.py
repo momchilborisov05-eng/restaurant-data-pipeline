@@ -156,7 +156,9 @@ def _known(reference: DataFrame, key: str, *columns: Column | str) -> DataFrame:
     return F.broadcast(reference.select(key, *columns).dropDuplicates([key]))
 
 
-def _versions(bronze: DataFrame, fields: Sequence[str], extra: Sequence[str] = ()) -> tuple[DataFrame, DataFrame]:
+def _versions(
+    bronze: DataFrame, fields: Sequence[str], extra: Sequence[str] = ()
+) -> tuple[DataFrame, DataFrame]:
     """Split bronze into malformed rows and well-formed rows with cleaned strings."""
     with_raw = bronze.withColumn("_raw", F.to_json(F.struct(*fields, *extra)))
     cleaned = with_raw.select(
@@ -530,9 +532,9 @@ def build_silver_shifts(
             F.col("clock_out_ts").alias("clock_out"),
             F.col("break_int").alias("break_minutes"),
             rate.cast(RATE).alias("hourly_rate"),
-            F.when(F.col("rate_dec").isNotNull(), F.lit("shift")).otherwise(F.lit("role_default")).alias(
-                "rate_source"
-            ),
+            F.when(F.col("rate_dec").isNotNull(), F.lit("shift"))
+            .otherwise(F.lit("role_default"))
+            .alias("rate_source"),
             (F.unix_timestamp("_effective_start") - F.unix_timestamp("clock_in_ts")).alias(
                 "overlap_seconds_trimmed"
             ),

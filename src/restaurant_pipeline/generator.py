@@ -165,6 +165,13 @@ class DailyTotals:
         return data
 
 
+ENTITIES = ("order", "order_line", "shift")
+
+
+def _entity_counters() -> dict[str, Counter[str]]:
+    return {entity: Counter() for entity in ENTITIES}
+
+
 @dataclass
 class Expected:
     orders_valid: int = 0
@@ -173,10 +180,20 @@ class Expected:
     superseded_orders: int = 0
     superseded_shifts: int = 0
     trimmed_shifts: int = 0
-    rejects: dict[str, Counter[str]] = field(
-        default_factory=lambda: {"order": Counter(), "order_line": Counter(), "shift": Counter()}
+    rejects: dict[str, Counter[str]] = field(default_factory=_entity_counters)
+    # Per business date: accepted records per entity, and rejects per entity and reason code.
+    valid_by_date: dict[date, Counter[str]] = field(default_factory=lambda: defaultdict(Counter))
+    rejects_by_date: dict[date, dict[str, Counter[str]]] = field(
+        default_factory=lambda: defaultdict(_entity_counters)
     )
     totals: dict[tuple[date, str], DailyTotals] = field(default_factory=lambda: defaultdict(DailyTotals))
+
+    def reject(self, entity: str, reason: str, day: date) -> None:
+        self.rejects[entity][reason] += 1
+        self.rejects_by_date[day][entity][reason] += 1
+
+    def accept(self, entity: str, day: date) -> None:
+        self.valid_by_date[day][entity] += 1
 
 
 @dataclass
@@ -261,7 +278,9 @@ class _Generator:
         special = self.rng.sample(pairs, k=min(len(pairs), config.late_files + 2))
         self.late_pairs = set(special[: config.late_files])
         self.missing_pos = {special[config.late_files]} if len(special) > config.late_files else set()
-        self.missing_shifts = {special[config.late_files + 1]} if len(special) > config.late_files + 1 else set()
+        self.missing_shifts = (
+            {special[config.late_files + 1]} if len(special) > config.late_files + 1 else set()
+        )
 
     # ----------------------------------------------------------------- employees
     def _build_employees(self) -> dict[str, dict[str, list[tuple[str, Decimal]]]]:
@@ -281,7 +300,11 @@ class _Generator:
 
     # -------------------------------------------------------------------- orders
     def _make_lines(self, channel: str, covers: int) -> list[dict[str, Any]]:
-        count = max(1, min(8, covers + self.rng.randint(0, 2))) if channel == "dine_in" else self.rng.randint(1, 3)
+        count = (
+            max(1, min(8, covers + self.rng.randint(0, 2)))
+            if channel == "dine_in"
+            else self.rng.randint(1, 3)
+        )
         lines = []
         for line_no in range(1, count + 1):
             item_id, name, category, price = self.rng.choice(MENU)
@@ -365,7 +388,9 @@ class _Generator:
                 refunded.add(order.record["order_id"])
 
         # Injected problems, at most one per clean closed sale order.
-        clean_pool = [o for o in orders if o.record["status"] == "closed" and o.record["order_id"] not in refunded]
+        clean_pool = [
+            o for o in orders if o.record["status"] == "closed" and o.record["order_id"] not in refunded
+        ]
         resend: list[dict[str, Any]] = []
         for order in clean_pool:
             order.dirt = _pick_band(self.rng, ORDER_DIRT)
@@ -381,7 +406,10 @@ class _Generator:
             pristine.remove(malformed)
         late_ids: set[str] = set()
         if (site.site_id, day) in self.late_pairs and pristine:
-            late_ids = {o.record["order_id"] for o in self.rng.sample(pristine, k=max(1, int(len(pristine) * LATE_SHARE)))}
+            late_ids = {
+                o.record["order_id"]
+                for o in self.rng.sample(pristine, k=max(1, int(len(pristine) * LATE_SHARE)))
+            }
 
         orphan: _Order | None = None
         if self.rng.random() < ORPHAN_REFUND_PROBABILITY:
@@ -398,7 +426,9 @@ class _Generator:
             self._record_order_outcome(order)
 
         arrival = day + timedelta(days=1)
-        self._write_lines("pos_orders", arrival, f"pos_orders_{site.site_id}_{day.isoformat()}.jsonl", main_rows)
+        self._write_lines(
+            "pos_orders", arrival, f"pos_orders_{site.site_id}_{day.isoformat()}.jsonl", main_rows
+        )
         if resend:
             resend_rows = [json.dumps(r, separators=(",", ":")) for r in resend]
             name = f"pos_orders_{site.site_id}_{day.isoformat()}_resend.jsonl"
@@ -418,7 +448,11 @@ class _Generator:
         elif order.dirt == "bad_timestamp":
             opened = datetime.fromisoformat(record["opened_at"])
             record["opened_at"] = self.rng.choice(
-                [opened.strftime("%d/%m/%Y %H:%M"), opened.strftime("%Y-%m-%d %H:%M"), f"{day:%Y-%m}-32T19:00:00"]
+                [
+                    opened.strftime("%d/%m/%Y %H:%M"),
+                    opened.strftime("%Y-%m-%d %H:%M"),
+                    f"{day:%Y-%m}-32T19:00:00",
+                ]
             )
         elif order.dirt == "non_positive_quantity":
             line = self.rng.choice(order.lines)
@@ -448,11 +482,12 @@ class _Generator:
             "refund_without_original": "REFUND_WITHOUT_ORIGINAL",
         }.get(order.dirt or "")
         if reason:
-            exp.rejects["order"][reason] += 1
+            exp.reject("order", reason, order.business_date)
             return
         if order.dirt in ("exact_duplicate", "updated_version"):
             exp.superseded_orders += 1
         exp.orders_valid += 1
+        exp.accept("order", order.business_date)
         totals = exp.totals[(order.business_date, order.site_id)]
         record = order.final
         is_sale = record["order_type"] == "sale"
@@ -463,9 +498,10 @@ class _Generator:
             totals.void_count += 1
         for line in record["lines"]:
             if int(line["quantity"]) <= 0:
-                exp.rejects["order_line"]["NON_POSITIVE_QUANTITY"] += 1
+                exp.reject("order_line", "NON_POSITIVE_QUANTITY", order.business_date)
                 continue
             exp.order_lines_valid += 1
+            exp.accept("order_line", order.business_date)
             gross, discount = _line_values(line)
             if is_sale and record["status"] == "closed":
                 totals.gross_sales += gross
@@ -487,8 +523,13 @@ class _Generator:
             "BARTENDER": max(1, round(1.5 * scale)),
             "HOST": 1 if scale > 0.9 else 0,
         }
-        patterns = [(10 * 60, 16 * 60 + 30), (11 * 60 + 30, 20 * 60), (16 * 60 + 30, 23 * 60 + 45), (17 * 60, 24 * 60 + 30)]
-        roster = []
+        patterns = [
+            (10 * 60, 16 * 60 + 30),
+            (11 * 60 + 30, 20 * 60),
+            (16 * 60 + 30, 23 * 60 + 45),
+            (17 * 60, 24 * 60 + 30),
+        ]
+        roster: list[tuple[str, tuple[int, int]]] = []
         for role_code, count in needs.items():
             for i in range(int(count)):
                 roster.append((role_code, patterns[(i + len(roster)) % len(patterns)]))
@@ -505,8 +546,12 @@ class _Generator:
             pool = [e for e in self.employees[site.site_id][role_code] if e[0] not in used[role_code]]
             employee_id, rate = self.rng.choice(pool)
             used[role_code].add(employee_id)
-            clock_in = midnight + timedelta(minutes=start_min + self.rng.randint(-12, 12), seconds=self.rng.randint(0, 59))
-            clock_out = midnight + timedelta(minutes=end_min + self.rng.randint(-10, 15), seconds=self.rng.randint(0, 59))
+            clock_in = midnight + timedelta(
+                minutes=start_min + self.rng.randint(-12, 12), seconds=self.rng.randint(0, 59)
+            )
+            clock_out = midnight + timedelta(
+                minutes=end_min + self.rng.randint(-10, 15), seconds=self.rng.randint(0, 59)
+            )
             hours = (clock_out - clock_in).total_seconds() / 3600
             break_minutes = self.rng.choice([30, 30, 45]) if hours > 6 else 0
             blank_rate = self.rng.random() < BLANK_RATE_PROBABILITY
@@ -529,7 +574,7 @@ class _Generator:
                 self.expected.superseded_shifts += 1
                 self._record_valid_shift(rows[-1], day, trim_seconds=0)
             else:
-                self.expected.rejects["shift"][self._shift_reason(dirt)] += 1
+                self.expected.reject("shift", self._shift_reason(dirt), day)
 
         overlaps: list[dict[str, Any]] = []
         if clean and self.rng.random() < OVERLAP_PROBABILITY:
@@ -540,7 +585,7 @@ class _Generator:
             if self.rng.random() < 0.5:  # double clock-in fully inside the first shift
                 extra["clock_in"] = _fmt_ts(base_in + timedelta(hours=1))
                 extra["clock_out"] = _fmt_ts(base_out - timedelta(hours=1))
-                self.expected.rejects["shift"]["OVERLAPPING_SHIFT"] += 1
+                self.expected.reject("shift", "OVERLAPPING_SHIFT", day)
             else:  # second shift starts an hour before the first one ends
                 extra_in = base_out - timedelta(hours=1)
                 extra["clock_in"] = _fmt_ts(extra_in)
@@ -554,11 +599,15 @@ class _Generator:
         rows.extend(overlaps)
         self._write_csv(day + timedelta(days=1), f"shifts_{site.site_id}_{day.isoformat()}.csv", rows)
 
-    def _apply_shift_dirt(self, row: dict[str, Any], dirt: str | None, clock_in: datetime) -> list[dict[str, Any]]:
+    def _apply_shift_dirt(
+        self, row: dict[str, Any], dirt: str | None, clock_in: datetime
+    ) -> list[dict[str, Any]]:
         if dirt == "missing_clock_out":
             row["clock_out"] = ""
         elif dirt == "bad_timestamp":
-            row["clock_in"] = self.rng.choice([clock_in.strftime("%d/%m/%Y %H:%M"), clock_in.strftime("%H:%M")])
+            row["clock_in"] = self.rng.choice(
+                [clock_in.strftime("%d/%m/%Y %H:%M"), clock_in.strftime("%H:%M")]
+            )
         elif dirt == "invalid_interval":
             row["clock_out"] = _fmt_ts(clock_in - timedelta(minutes=30))
         elif dirt == "too_long":
@@ -569,7 +618,9 @@ class _Generator:
             return [row, dict(row)]
         elif dirt == "corrected_version":
             corrected = dict(row)
-            new_out = datetime.fromisoformat(row["clock_out"]) + timedelta(minutes=self.rng.choice([-15, -10, 10, 20, 30]))
+            new_out = datetime.fromisoformat(row["clock_out"]) + timedelta(
+                minutes=self.rng.choice([-15, -10, 10, 20, 30])
+            )
             corrected["clock_out"] = _fmt_ts(new_out)
             corrected["updated_at"] = _fmt_ts(new_out + timedelta(hours=8))
             return [row, corrected]
@@ -588,7 +639,9 @@ class _Generator:
     def _record_valid_shift(self, row: dict[str, Any], day: date, trim_seconds: int) -> None:
         clock_in = datetime.fromisoformat(row["clock_in"])
         clock_out = datetime.fromisoformat(row["clock_out"])
-        paid_seconds = max(0, int((clock_out - clock_in).total_seconds()) - trim_seconds - int(row["break_minutes"]) * 60)
+        paid_seconds = max(
+            0, int((clock_out - clock_in).total_seconds()) - trim_seconds - int(row["break_minutes"]) * 60
+        )
         hours = (Decimal(paid_seconds) / Decimal(3600)).quantize(CENT, ROUND_HALF_UP)
         rate = Decimal(row["hourly_rate"]) if row["hourly_rate"] else ROLE_RATES[row["role_code"]]
         totals = self.expected.totals[(day, row["site_id"])]
@@ -596,6 +649,7 @@ class _Generator:
         totals.labour_hours += hours
         totals.labour_cost += (hours * rate).quantize(CENT, ROUND_HALF_UP)
         self.expected.shifts_valid += 1
+        self.expected.accept("shift", day)
 
     # --------------------------------------------------------------------- files
     def _write_lines(self, feed: str, arrival: date, name: str, rows: list[str]) -> None:
@@ -658,6 +712,15 @@ def manifest_dict(result: GenerationResult) -> dict[str, Any]:
     totals_by_date: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
     for (day, site_id), totals in sorted(exp.totals.items()):
         totals_by_date[day.isoformat()][site_id] = totals.as_json()
+    by_date: dict[str, dict[str, Any]] = {}
+    for day in result.config.business_dates:
+        rejects = exp.rejects_by_date.get(day, _entity_counters())
+        by_date[day.isoformat()] = {
+            "valid": {entity: exp.valid_by_date.get(day, Counter())[entity] for entity in ENTITIES},
+            "rejects": {
+                entity: dict(sorted((k, v) for k, v in rejects[entity].items() if v)) for entity in ENTITIES
+            },
+        }
     return {
         "config": {
             "sites": result.config.sites,
@@ -679,7 +742,10 @@ def manifest_dict(result: GenerationResult) -> dict[str, Any]:
             "superseded_orders": exp.superseded_orders,
             "superseded_shifts": exp.superseded_shifts,
             "trimmed_shifts": exp.trimmed_shifts,
-            "rejects": {entity: dict(sorted((k, v) for k, v in c.items() if v)) for entity, c in exp.rejects.items()},
+            "rejects": {
+                entity: dict(sorted((k, v) for k, v in c.items() if v)) for entity, c in exp.rejects.items()
+            },
+            "by_date": by_date,
             "daily_site_totals": totals_by_date,
         },
     }
@@ -691,5 +757,7 @@ def generate(config: GeneratorConfig, landing_root: Path) -> GenerationResult:
     if landing.root.exists() and any(landing.root.iterdir()):
         raise FileExistsError(f"{landing.root} is not empty; generate into a fresh folder")
     result = _Generator(config, landing).run()
-    landing.manifest.write_text(json.dumps(manifest_dict(result), indent=2) + "\n", encoding="utf-8", newline="\n")
+    landing.manifest.write_text(
+        json.dumps(manifest_dict(result), indent=2) + "\n", encoding="utf-8", newline="\n"
+    )
     return result
