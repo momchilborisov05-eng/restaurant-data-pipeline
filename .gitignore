@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+build/
+dist/
+
+# Tooling caches
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Pipeline output (generated, never committed)
+data/
+spark-warehouse/
+metastore_db/
+derby.log
+
+# Local secrets
+.env
+
+# Editors
+.vscode/
+.idea/

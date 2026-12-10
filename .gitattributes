@@ -1,0 +1,3 @@
+# Keep LF endings everywhere so migration checksums and generated files are identical on every OS.
+* text=auto eol=lf
+*.parquet binary
